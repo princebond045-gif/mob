@@ -15,6 +15,11 @@ const {
   REFERRAL_COMMISSION_STATUS
 } = require('../constants');
 const { round2 } = require('../utils/money');
+const {
+  isUsableUrl,
+  getBackendBaseUrl,
+  getClientBaseUrl
+} = require('../utils/urlHelper');
 const { getPolicy } = require('../services/policyService');
 const walletService = require('../services/walletService');
 const commissionService = require('../services/commissionService');
@@ -30,9 +35,10 @@ const {
   fetchTransactionStatus
 } = require('../config/qfix');
 
-const getQfixCallbackUrl = () => {
-  if (process.env.QFIX_CALLBACK_URL) return process.env.QFIX_CALLBACK_URL;
-  const backendUrl = (process.env.BACKEND_URL || '').replace(/\/+$/, '');
+const getQfixCallbackUrl = (req) => {
+  const configured = isUsableUrl(process.env.QFIX_CALLBACK_URL);
+  if (configured) return configured;
+  const backendUrl = getBackendBaseUrl(req);
   return backendUrl
     ? `${backendUrl}/api/v1/wallet/qfix/callback`
     : 'http://localhost:5005/api/v1/wallet/qfix/callback';
@@ -312,7 +318,8 @@ const createPaymentOrder = asyncHandler(async (req, res) => {
   const coinsToCredit = Math.floor(inr * config.coinsPerInr);
   const amountInPaise = Math.round(inr * 100);
   const reference = generateReference('DGTOPUP');
-  const callbackUrl = getQfixCallbackUrl();
+  const callbackUrl = getQfixCallbackUrl(req);
+  const frontendOrigin = getClientBaseUrl(req);
 
   const order = await PaymentOrder.create({
     userId: req.user._id,
@@ -332,7 +339,9 @@ const createPaymentOrder = asyncHandler(async (req, res) => {
     userAgent: req.headers['user-agent'] || '',
     metadata: {
       createdAtClient: new Date().toISOString(),
-      gateway: 'qfix'
+      gateway: 'qfix',
+      callbackUrl,
+      frontendOrigin
     }
   });
 
@@ -494,14 +503,20 @@ const verifyPayment = asyncHandler(async (req, res) => {
 // @desc    QFix hosted checkout callback / return URL
 // @route   GET|POST /api/v1/wallet/qfix/callback
 const qfixCallback = asyncHandler(async (req, res) => {
-  const clientUrl = (config.clientUrl || 'http://localhost:5173').replace(/\/+$/, '');
+  // Gateway-initiated redirect: Origin/Referer belongs to QFix, so rely on the
+  // frontend origin stored at order creation; fall back to config/backend.
+  const fallbackClientUrl = (
+    config.clientUrl ||
+    getBackendBaseUrl(req) ||
+    'http://localhost:5173'
+  ).replace(/\/+$/, '');
 
   try {
     const source = { ...(req.query || {}), ...(req.body || {}) };
     const encrypted = source.payload || source.encPayload;
 
     if (!encrypted) {
-      return res.redirect(`${clientUrl}/wallet?payment=failed&reason=missing_payload`);
+      return res.redirect(`${fallbackClientUrl}/wallet?payment=failed&reason=missing_payload`);
     }
 
     let data;
@@ -509,7 +524,7 @@ const qfixCallback = asyncHandler(async (req, res) => {
       data = parsePipe(decryptPayload(encrypted));
     } catch (err) {
       console.error('[QFix] callback decrypt error:', err.message);
-      return res.redirect(`${clientUrl}/wallet?payment=failed&reason=invalid_payload`);
+      return res.redirect(`${fallbackClientUrl}/wallet?payment=failed&reason=invalid_payload`);
     }
 
     const reference =
@@ -519,13 +534,18 @@ const qfixCallback = asyncHandler(async (req, res) => {
       data.udf_3;
 
     if (!reference) {
-      return res.redirect(`${clientUrl}/wallet?payment=failed&reason=missing_reference`);
+      return res.redirect(`${fallbackClientUrl}/wallet?payment=failed&reason=missing_reference`);
     }
 
     const order = await findOrderByReference(reference);
     if (!order) {
-      return res.redirect(`${clientUrl}/wallet?payment=failed&reason=order_not_found`);
+      return res.redirect(`${fallbackClientUrl}/wallet?payment=failed&reason=order_not_found`);
     }
+
+    const clientUrl = (
+      isUsableUrl(order?.metadata?.frontendOrigin) ||
+      fallbackClientUrl
+    ).replace(/\/+$/, '');
 
     const isSuccess = String(data.result || data.status || '').toUpperCase() === 'SUCCESS';
 
@@ -554,7 +574,7 @@ const qfixCallback = asyncHandler(async (req, res) => {
     );
   } catch (error) {
     console.error('[QFix] callback error:', error);
-    return res.redirect(`${clientUrl}/wallet?payment=failed&reason=server_error`);
+    return res.redirect(`${fallbackClientUrl}/wallet?payment=failed&reason=server_error`);
   }
 });
 
