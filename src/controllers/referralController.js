@@ -7,9 +7,14 @@ const { REFERRAL_SOURCES } = require('../constants');
 const referralService = require('../services/referralService');
 const { getPolicy } = require('../services/policyService');
 const { emitReferralJoined } = require('../services/socketService');
+const { getClientBaseUrl } = require('../utils/urlHelper');
 
-const buildReferralLink = (code) => {
-  const base = String(config.clientUrl || 'http://localhost:5173').replace(/\/+$/, '');
+const buildReferralLink = (code, req) => {
+  const base = (
+    getClientBaseUrl(req) ||
+    config.clientUrl ||
+    'http://localhost:5173'
+  ).replace(/\/+$/, '');
   return `${base}/register?ref=${encodeURIComponent(code)}`;
 };
 
@@ -38,7 +43,7 @@ const getMyReferral = asyncHandler(async (req, res) => {
       200,
       {
         code: user.referralCode,
-        link: buildReferralLink(user.referralCode),
+        link: buildReferralLink(user.referralCode, req),
         rates: {
           l1: policy.referral.levels.l1,
           l2: policy.referral.levels.l2,
